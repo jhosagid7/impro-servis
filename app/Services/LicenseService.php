@@ -1,0 +1,161 @@
+<?php
+
+namespace App\Services;
+
+use App\Models\License;
+use Carbon\Carbon;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Str;
+
+class LicenseService
+{
+    /**
+     * Get the unique Client ID for this installation.
+     * Generates one if it doesn't exist.
+     */
+    public function getClientId(): string
+    {
+        // Check if we have a stored client ID in a file (persistent across DB wipes)
+        $path = storage_path('app/client_id.txt');
+        
+        if (file_exists($path)) {
+            return trim(file_get_contents($path));
+        }
+
+        // Generate a new UUID
+        $clientId = (string) Str::uuid();
+        
+        // Ensure directory exists
+        if (!is_dir(dirname($path))) {
+            mkdir(dirname($path), 0755, true);
+        }
+        
+        file_put_contents($path, $clientId);
+
+        return $clientId;
+    }
+
+    /**
+     * Validate a license key string.
+     * Returns true if valid and saves to DB, false otherwise.
+     */
+    public function activateLicense(string $licenseKey): bool
+    {
+        try {
+            // 1. Decode the base64 license
+            $decoded = base64_decode($licenseKey);
+            if (!$decoded) return false;
+
+            // 2. Extract data and signature
+            // Format: JSON_DATA . "||" . SIGNATURE
+            $parts = explode('||', $decoded);
+            if (count($parts) !== 2) return false;
+
+            $jsonData = $parts[0];
+            $signature = base64_decode($parts[1]);
+
+            // 3. Verify Signature using Public Key
+            $publicKeyPath = base_path('public_key.pem');
+            if (!file_exists($publicKeyPath)) {
+                throw new \Exception("Public key (public_key.pem) not found at base path");
+            }
+            
+            $publicKey = file_get_contents($publicKeyPath);
+            if (!$publicKey) throw new \Exception("Public key could not be read");
+
+            $valid = openssl_verify($jsonData, $signature, $publicKey, OPENSSL_ALGO_SHA512);
+
+            if ($valid !== 1) {
+                return false; // Invalid signature
+            }
+
+            // 4. Parse JSON Data
+            $data = json_decode($jsonData, true);
+            if (!$data || !isset($data['client_id']) || !isset($data['expires_at'])) {
+                return false;
+            }
+
+            // 5. Verify Client ID matches this system
+            if ($data['client_id'] !== $this->getClientId()) {
+                return false; // License belongs to another machine
+            }
+
+            // 6. Save to Database
+            License::create([
+                'license_key' => $licenseKey,
+                'client_id' => $data['client_id'],
+                'expires_at' => Carbon::parse($data['expires_at']),
+            ]);
+            
+            // Clear cache so the new license is loaded immediately
+            Cache::forget('active_license_v2');
+
+            return true;
+
+        } catch (\Exception $e) {
+            \Illuminate\Support\Facades\Log::error("License activation error: " . $e->getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Check if the system has a valid active license.
+     */
+    public function checkLicense(): array
+    {
+        $clientId = $this->getClientId();
+
+        // Get the latest license with 1-hour cache to avoid redundant hits per request
+        $license = Cache::remember('active_license_v2', 3600, function () {
+            return License::latest('created_at')->first();
+        });
+
+        if (!$license) {
+            return [
+                'status' => 'invalid',
+                'message' => 'No license found',
+                'days_remaining' => 0,
+                'modules' => []
+            ];
+        }
+
+        $expiresAt = $license->expires_at;
+        $now = Carbon::now();
+
+        if ($now->gt($expiresAt)) {
+            return [
+                'status' => 'expired',
+                'message' => 'License expired on ' . $expiresAt->format('d/m/Y'),
+                'days_remaining' => 0,
+                'modules' => []
+            ];
+        }
+
+        $daysRemaining = $now->diffInDays($expiresAt, false);
+
+        // Extraer módulos y configuraciones del payload
+        $modules = [];
+        $maxDevices = 1;
+        $type = 'DESCONOCIDO';
+        try {
+            $decoded = base64_decode($license->license_key);
+            $parts = explode('||', $decoded);
+            if (isset($parts[0])) {
+                $data = json_decode($parts[0], true);
+                $modules = $data['modules'] ?? [];
+                $maxDevices = $data['max_devices'] ?? 1;
+                $type = $data['type'] ?? 'DESCONOCIDO';
+            }
+        } catch (\Exception $e) {}
+
+        return [
+            'status' => 'active',
+            'message' => 'License active',
+            'days_remaining' => (int) $daysRemaining,
+            'expires_at' => $expiresAt,
+            'type' => $type,
+            'modules' => $modules,
+            'max_devices' => $maxDevices
+        ];
+    }
+}
